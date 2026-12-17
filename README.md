@@ -7,11 +7,11 @@ It can also suggest one small, self-contained `good first issue` when no signifi
 ## Requirements
 
 - Node.js 20 or newer
-- Codex CLI installed and able to run `codex exec`
+- Antigravity CLI Installed
 - GitHub CLI (`gh`) authenticated with permission to create issues in the target repository
 - An npm project with dependencies installed if you want the build and npm audit steps
 
-The source review sends repository context to the Codex CLI using the account configured for that CLI.
+The source review sends repository context to the AGY CLI using the account configured for that CLI.
 
 ## Try it locally
 
