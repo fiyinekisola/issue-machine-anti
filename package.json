@@ -1,7 +1,7 @@
 {
   "name": "issue-machine",
   "version": "0.1.0",
-  "description": "Codex-powered issue triage for GitHub repositories",
+  "description": "AntiGravity-powered issue triage for GitHub repositories",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "bin": {
