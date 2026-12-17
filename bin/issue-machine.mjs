@@ -108,47 +108,15 @@ function findGh() {
   return process.platform === 'win32' ? 'gh.exe' : 'gh';
 }
 
-function findCodex() {
-  if (process.env.CODEX_BIN) {
-    if (!existsSync(process.env.CODEX_BIN)) {
-      throw new Error(`CODEX_BIN does not point to a file: ${process.env.CODEX_BIN}`);
-    }
-    return process.env.CODEX_BIN;
-  }
-  if (process.platform !== 'win32') return 'codex';
-
-  try {
-    const located = execFileSync('where.exe', ['codex.exe'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-      .split(/\r?\n/).map((item) => item.trim()).find(Boolean);
-    if (located && existsSync(located)) return located;
-  } catch {
-    // The Codex desktop app executable may not be on PATH.
-  }
-
-  try {
-    const install = execFileSync('powershell.exe', [
-      '-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
-      "(Get-AppxPackage -Name 'OpenAI.Codex' | Select-Object -First 1 -ExpandProperty InstallLocation)",
-    ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-    const bundled = path.join(install, 'app', 'resources', 'codex.exe');
-    if (install && existsSync(bundled)) return bundled;
-  } catch {
-    // Allow a standalone Codex CLI installation to be resolved below.
-  }
-
-  return 'codex.exe';
-}
-
-// Which agent does the review: codex (default), agy (Antigravity CLI) or gemini (Gemini CLI).
+// Which agent does the review: agy (Antigravity CLI, default) or gemini (Gemini CLI).
 // Set ISSUE_MACHINE_AGENT to switch. AGY_BIN / GEMINI_BIN can point at the executable.
-const AGENT = (process.env.ISSUE_MACHINE_AGENT || 'codex').toLowerCase();
-if (!['codex', 'agy', 'gemini'].includes(AGENT)) {
-  throw new Error(`ISSUE_MACHINE_AGENT must be codex, agy or gemini, got: ${AGENT}`);
+const AGENT = (process.env.ISSUE_MACHINE_AGENT || 'agy').toLowerCase();
+if (!['agy', 'gemini'].includes(AGENT)) {
+  throw new Error(`ISSUE_MACHINE_AGENT must be agy or gemini, got: ${AGENT}`);
 }
 const AGENT_TIMEOUT_MS = 15 * 60 * 1000;
 
 function findAgent() {
-  if (AGENT === 'codex') return findCodex();
   const envName = AGENT === 'agy' ? 'AGY_BIN' : 'GEMINI_BIN';
   if (process.env[envName]) {
     if (!existsSync(process.env[envName])) {
@@ -159,13 +127,20 @@ function findAgent() {
   return AGENT;
 }
 
-// agy and gemini cannot enforce an output schema, so the reply is parsed and checked here.
 function extractJson(text) {
   const cleaned = text.replace(/```(?:json)?/gi, '');
   const start = cleaned.indexOf('{');
   const end = cleaned.lastIndexOf('}');
   if (start === -1 || end <= start) throw new Error('The agent did not return a JSON object.');
-  return JSON.parse(cleaned.slice(start, end + 1));
+  const parsed = JSON.parse(cleaned.slice(start, end + 1));
+  // agy --output-format json may wrap the model payload in a result/response field
+  if (!Array.isArray(parsed.findings) && typeof parsed.result === 'string') {
+    return extractJson(parsed.result);
+  }
+  if (!Array.isArray(parsed.findings) && parsed.result && typeof parsed.result === 'object') {
+    return parsed.result;
+  }
+  return parsed;
 }
 
 const FINDING_TYPES = ['Bug', 'Task'];
@@ -208,7 +183,6 @@ const hasBuildScript = typeof projectPackage?.scripts?.build === 'string';
 const hasNpmLock = existsSync(path.join(root, 'package-lock.json')) || existsSync(path.join(root, 'npm-shrinkwrap.json'));
 const schema = path.join(packageRoot, 'finding.schema.json');
 const temp = mkdtempSync(path.join(tmpdir(), 'issue-machine-'));
-const resultFile = path.join(temp, 'findings.json');
 
 try {
   const existing = JSON.parse(run(gh, [
@@ -311,51 +285,38 @@ try {
   ].join('\n');
 
   print(`Reviewing ${repo} with ${AGENT}...`);
-  let findings;
-  if (AGENT === 'codex') {
-    try {
-      execFileSync(agent, [
-        'exec', '--ephemeral', '--sandbox', 'read-only', '--cd', root,
-        '--output-schema', schema, '-o', resultFile, prompt,
-      ], {
-        cwd: root,
-        encoding: 'utf8',
-        stdio: ['ignore', 'ignore', 'pipe'],
-        maxBuffer: 10 * 1024 * 1024,
-      });
-    } catch (error) {
-      const details = String(error.stderr || error.message).trim().split(/\r?\n/).slice(-12).join('\n');
-      throw new Error(`Codex review failed${details ? `:\n${details}` : ''}`);
-    }
-    findings = JSON.parse(readFileSync(resultFile, 'utf8')).findings;
-  } else {
-    // The schema goes into the prompt because these CLIs cannot enforce one.
-    const jsonPrompt = [
-      prompt,
-      'Return ONLY one JSON object that validates against this JSON Schema. No markdown fences and no text before or after it.',
-      readFileSync(schema, 'utf8'),
-    ].join('\n\n');
-    const agentArgs = AGENT === 'agy' ? ['-p', jsonPrompt, '--sandbox'] : ['-p', jsonPrompt];
-    const result = spawnSync(agent, agentArgs, {
-      cwd: root,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      maxBuffer: 10 * 1024 * 1024,
-      timeout: AGENT_TIMEOUT_MS,
-    });
-    if (result.error || result.status !== 0) {
-      const timedOut = result.error?.code === 'ETIMEDOUT';
-      const details = String(result.stderr || result.error?.message || '').trim().split(/\r?\n/).slice(-12).join('\n');
-      const hint = timedOut ? ' (timed out; agy -p can hang when its output is piped, try ISSUE_MACHINE_AGENT=gemini)' : '';
-      throw new Error(`${AGENT} review failed${hint}${details ? `:\n${details}` : ''}`);
-    }
-    const parsed = extractJson(result.stdout);
-    const candidates = Array.isArray(parsed.findings) ? parsed.findings : [];
-    findings = candidates.filter(isValidFinding);
-    if (findings.length < candidates.length) {
-      print(`Dropped ${candidates.length - findings.length} malformed finding(s).`);
-    }
+  const jsonPrompt = [
+    prompt,
+    'Return ONLY one JSON object that validates against this JSON Schema. No markdown fences and no text before or after it.',
+    readFileSync(schema, 'utf8'),
+  ].join('\n\n');
+
+  const agentArgs = AGENT === 'agy'
+    ? ['-p', jsonPrompt, '--json-schema', schema, '--output-format', 'json', '--sandbox']
+    : ['-p', jsonPrompt];
+
+  const result = spawnSync(agent, agentArgs, {
+    cwd: root,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: AGENT_TIMEOUT_MS,
+  });
+
+  if (result.error || result.status !== 0) {
+    const timedOut = result.error?.code === 'ETIMEDOUT';
+    const details = String(result.stderr || result.error?.message || '').trim().split(/\r?\n/).slice(-12).join('\n');
+    const hint = timedOut ? ' (timed out; try ISSUE_MACHINE_AGENT=gemini)' : '';
+    throw new Error(`${AGENT} review failed${hint}${details ? `:\n${details}` : ''}`);
   }
+
+  const parsed = extractJson(result.stdout);
+  const candidates = Array.isArray(parsed.findings) ? parsed.findings : [];
+  const findings = candidates.filter(isValidFinding);
+  if (findings.length < candidates.length) {
+    print(`Dropped ${candidates.length - findings.length} malformed finding(s).`);
+  }
+
   if (findings.length === 0) {
     print('No actionable findings.');
     process.exitCode = 0;
